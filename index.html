@@ -1,0 +1,446 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TCP 封包模擬 TCP Simulator — 握手、滑動視窗、擁塞控制</title>
+<style>
+:root{--bg:#0f1420;--card:#1a2233;--card2:#222d45;--text:#e8edf7;--muted:#9aa7c2;--accent:#5eead4;--accent2:#fbbf24;--bad:#f87171;--good:#4ade80;--border:#33415e;--blue:#60a5fa}
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,"Noto Sans TC","PingFang TC",sans-serif;background:var(--bg);color:var(--text);line-height:1.55}
+header{padding:20px 16px 8px;max-width:1080px;margin:auto}h1{margin:0;font-size:1.55rem}h1 .en{color:var(--accent);font-size:1rem}
+.sub{color:var(--muted);margin:.35em 0 0}
+main{max-width:1080px;margin:auto;padding:12px 16px 28px;display:grid;gap:14px}
+.card{background:var(--card);border:1px solid var(--border);border-radius:14px;padding:14px}
+.card h2{margin:0 0 10px;font-size:1.05rem}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+button{padding:9px 13px;border-radius:10px;border:1px solid var(--border);background:var(--card2);color:var(--text);cursor:pointer;font-size:.93rem;min-height:44px}
+button:active{transform:scale(.98)}button.primary{background:var(--accent);color:#06251f;border-color:transparent;font-weight:700}
+button.scenario{border-color:var(--accent2);color:var(--accent2)}
+label{font-size:.88rem;color:var(--muted)}
+input[type=range]{accent-color:var(--accent);min-width:110px}
+select{padding:9px;border-radius:10px;border:1px solid var(--border);background:var(--card2);color:var(--text)}
+.ctl{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px 18px}
+.ctl .val{color:var(--accent);font-weight:700}
+#diagramWrap,#chartWrap{overflow:auto;background:#121a2b;border:1px solid var(--border);border-radius:12px;max-height:560px}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:10px}
+.stat{background:var(--card2);border:1px solid var(--border);border-radius:12px;padding:10px;text-align:center}
+.stat .num{font-size:1.3rem;font-weight:800;color:var(--accent)}
+.stat .lbl{font-size:.8rem;color:var(--muted)}
+#log{background:#0a0f1a;border:1px solid var(--border);border-radius:12px;padding:12px;height:170px;overflow-y:auto;font-family:ui-monospace,monospace;font-size:.85rem;white-space:pre-wrap}
+#log .lost{color:var(--bad)}#log .ack{color:var(--blue)}#log .ctl2{color:var(--accent2)}
+.note{color:var(--muted);font-size:.9rem}
+code{font-family:ui-monospace,monospace;background:var(--card2);padding:1px 6px;border-radius:6px;color:var(--accent)}
+footer{max-width:1080px;margin:auto;padding:0 16px 34px;color:var(--muted);font-size:.82rem}
+@media(min-width:860px){.grid2{display:grid;grid-template-columns:1.2fr 1fr;gap:14px}}
+</style>
+</head>
+<body>
+<header>
+<h1>📦 TCP 封包模擬 <span class="en">TCP Simulator</span></h1>
+<p class="sub">三次握手 → 滑動視窗傳資料 → 遺失重傳（逾時 / 快速重傳）→ 擁塞控制 → 四次揮手。全部在本機模擬，可逐步播放。</p>
+</header>
+<main>
+<section class="card">
+<h2>🎛️ 控制與情境</h2>
+<div class="row">
+<button class="scenario" data-scenario="normal">情境：正常傳輸</button>
+<button class="scenario" data-scenario="fast">情境：快速重傳（3 dup ACK）</button>
+<button class="scenario" data-scenario="timeout">情境：逾時重傳</button>
+<button class="scenario" data-scenario="lossy">情境：高遺失率</button>
+</div>
+<div class="ctl" style="margin-top:12px">
+<div><label>接收視窗 rwnd：<span class="val" id="winVal">4</span> 段</label><br><input type="range" id="win" min="1" max="10" value="4"></div>
+<div><label>封包遺失率：<span class="val" id="lossVal">0%</span></label><br><input type="range" id="loss" min="0" max="50" value="0"></div>
+<div><label>損壞率（checksum 失敗）：<span class="val" id="corruptVal">0%</span></label><br><input type="range" id="corrupt" min="0" max="30" value="0"></div>
+<div><label>資料段數：<span class="val" id="segVal">12</span> 段（每段 100 bytes）</label><br><input type="range" id="segs" min="4" max="30" value="12"></div>
+<div><label>播放速度</label><br><select id="speed"><option value="900">慢</option><option value="450" selected>中</option><option value="150">快</option></select></div>
+</div>
+<div class="row" style="margin-top:12px">
+<button id="btnPlay" class="primary">▶ 播放</button>
+<button id="btnStep">⏭ 單步</button>
+<button id="btnRunAll">⏩ 跑到結束</button>
+<button id="btnReset">↺ 重置</button>
+<span class="note" id="phaseInfo"></span>
+</div>
+</section>
+
+<section class="card">
+<h2>📊 統計</h2>
+<div class="stats" id="stats"></div>
+</section>
+
+<div class="grid2">
+<section class="card">
+<h2>🔀 序列圖（Client ⇄ Server）</h2>
+<div id="diagramWrap"></div>
+<p class="note">藍色箭頭 = 資料/控制封包，綠色 = ACK，紅色虛線 ✕ = 遺失或損壞。seq/ack 為位元組序號（MSS=100）。</p>
+</section>
+<section class="card">
+<h2>📈 擁塞視窗 cwnd</h2>
+<div id="chartWrap"></div>
+<p class="note" id="ccInfo"></p>
+<h2 style="margin-top:14px">🧾 事件紀錄</h2>
+<div id="log"></div>
+</section>
+</div>
+
+<section class="card">
+<h2>📐 模型範圍（誠實聲明）</h2>
+<p class="note">教學用簡化模型：單向資料傳輸（Client→Server）、固定 MSS=100 bytes、離散事件步進（非真實時間）、RTT 以 EWMA 估計（<code>SRTT = 7/8·SRTT + 1/8·sample</code>）、擁塞控制採經典 TCP Reno 風格（slow start 指數成長、congestion avoidance 線性成長、3 dup ACK 快速重傳 + fast recovery、逾時 cwnd 歸 1）。未模擬：SACK、延遲 ACK、Nagle、ECN、BBR/CUBIC、雙向資料、真實網路抖動與亂序（out-of-order 僅由遺失造成）。</p>
+</section>
+</main>
+<footer>
+<p>免責聲明：本網站為非營利教育用途的互動示範，模擬為簡化模型，不代表真實 TCP 實作的完整行為；正式學習請參考 RFC 9293 等規格文件。所有運算皆在本機瀏覽器執行，不蒐集任何資料。</p>
+</footer>
+<script>
+'use strict';
+/* ================= Congestion control (TCP Reno style) ================= */
+function createCongestion(opts){
+  opts=opts||{};
+  const cc={
+    cwnd:opts.initialCwnd||1,
+    ssthresh:opts.ssthresh||8,
+    phase:'slow-start',
+    onAck(n){
+      n=n||1;
+      if(cc.phase==='fast-recovery'){
+        cc.cwnd=cc.ssthresh;
+        cc.phase='congestion-avoidance';
+      }else if(cc.cwnd<cc.ssthresh){
+        cc.cwnd+=n; // slow start: +1 per ACK => doubles per RTT
+        if(cc.cwnd>=cc.ssthresh)cc.phase='congestion-avoidance';
+      }else{
+        cc.cwnd+=n/cc.cwnd; // congestion avoidance: ~+1 per RTT
+        cc.phase='congestion-avoidance';
+      }
+      return cc.cwnd;
+    },
+    onTimeout(){
+      cc.ssthresh=Math.max(2,Math.floor(cc.cwnd/2));
+      cc.cwnd=1;
+      cc.phase='slow-start';
+    },
+    onFastRetransmit(){
+      cc.ssthresh=Math.max(2,Math.floor(cc.cwnd/2));
+      cc.cwnd=cc.ssthresh+3; // +3 for the 3 dup ACKs that left the network
+      cc.phase='fast-recovery';
+    },
+  };
+  if(cc.cwnd>=cc.ssthresh)cc.phase='congestion-avoidance';
+  return cc;
+}
+function mulberry32(seed){
+  let a=seed>>>0;
+  return function(){
+    a|=0;a=a+0x6D2B79F5|0;
+    let t=Math.imul(a^a>>>15,1|a);
+    t=t+Math.imul(t^t>>>7,61|t)^t;
+    return((t^t>>>14)>>>0)/4294967296;
+  };
+}
+/* ================= TCP simulation ================= */
+const MSS=100;
+function createSim(opts){
+  opts=opts||{};
+  const clientISN=opts.clientISN!=null?opts.clientISN:1000;
+  const serverISN=opts.serverISN!=null?opts.serverISN:5000;
+  const total=opts.totalSegments||12;
+  const rwnd=opts.windowSize||4;
+  const lossRate=opts.lossRate||0,corruptRate=opts.corruptRate||0;
+  const rng=mulberry32(opts.seed!=null?opts.seed:42);
+  const dropOnce=new Set(opts.dropOnce||[]);
+  const droppedOnce=new Set();
+  const cc=createCongestion({initialCwnd:opts.initialCwnd,ssthresh:opts.ssthresh});
+  const sim={
+    phase:'closed',tick:0,packets:[],events:[],
+    clientISN,serverISN,total,rwnd,cc,
+    base:0,next:0, // segment indices: [base,next) sent but unacked
+    receiverExpected:0,receiverBuffer:new Set(),
+    inFlight:[], // {kind:'data'|'ack',seg,ackSeg,lost,corrupt}
+    dupAckCount:0,lastAckSeg:-1,
+    srtt:100,rto:300,
+    stats:{sent:0,retransmits:0,timeouts:0,fastRetransmits:0,dupAcks:0,lost:0,corrupted:0,ackedSegments:0},
+    cwndHistory:[{t:0,cwnd:cc.cwnd,ssthresh:cc.ssthresh,phase:cc.phase}],
+    done:false,
+  };
+  const seqOf=seg=>clientISN+1+seg*MSS;
+  function record(pkt,eventText,cls){
+    sim.packets.push(pkt);
+    sim.events.push({t:sim.tick,text:eventText,cls:cls||''});
+    sim.cwndHistory.push({t:sim.tick,cwnd:cc.cwnd,ssthresh:cc.ssthresh,phase:cc.phase});
+  }
+  function sendData(seg,isRetransmit){
+    let lost=false,corrupt=false;
+    if(dropOnce.has(seg)&&!droppedOnce.has(seg)){lost=true;droppedOnce.add(seg);}
+    else if(rng()<lossRate)lost=true;
+    else if(rng()<corruptRate)corrupt=true;
+    sim.stats.sent++;
+    if(isRetransmit)sim.stats.retransmits++;
+    if(lost)sim.stats.lost++;
+    if(corrupt)sim.stats.corrupted++;
+    const pkt={from:'C',to:'S',flags:'PSH+ACK',seq:seqOf(seg),ack:serverISN+1,len:MSS,seg,
+      lost,corrupt,retransmit:!!isRetransmit,t:sim.tick,
+      label:'DATA seg#'+seg+' seq='+seqOf(seg)+' len='+MSS+(isRetransmit?'（重傳）':'')};
+    sim.inFlight.push({kind:'data',seg,lost,corrupt,pkt});
+    record(pkt,(lost?'✕ 遺失 ':'→ ')+pkt.label,lost?'lost':'');
+    return pkt;
+  }
+  function queueAck(){
+    const ackSeg=sim.receiverExpected; // cumulative: next expected
+    const pkt={from:'S',to:'C',flags:'ACK',seq:serverISN+1,ack:seqOf(ackSeg),len:0,t:sim.tick,
+      label:'ACK ack='+seqOf(ackSeg)};
+    sim.inFlight.push({kind:'ack',ackSeg,pkt});
+    return pkt;
+  }
+  function deliverData(item){
+    if(item.lost)return; // already logged at send time
+    if(item.corrupt){
+      sim.events.push({t:sim.tick,text:'✕ seg#'+item.seg+' checksum 失敗，丟棄並回 dup ACK',cls:'lost'});
+      const pkt=queueAck();pkt.label+='（dup）';record(pkt,'← '+pkt.label,'ack');
+      return;
+    }
+    if(item.seg===sim.receiverExpected){
+      sim.receiverExpected++;
+      while(sim.receiverBuffer.has(sim.receiverExpected)){
+        sim.receiverBuffer.delete(sim.receiverExpected);
+        sim.receiverExpected++;
+      }
+      const pkt=queueAck();record(pkt,'← '+pkt.label+'（累積確認至 seg#'+(sim.receiverExpected-1)+'）','ack');
+    }else if(item.seg>sim.receiverExpected){
+      sim.receiverBuffer.add(item.seg);
+      const pkt=queueAck();pkt.label+='（dup，缺 seg#'+sim.receiverExpected+'）';
+      record(pkt,'← '+pkt.label,'ack');
+    }else{
+      const pkt=queueAck();pkt.label+='（dup，舊段）';record(pkt,'← '+pkt.label,'ack');
+    }
+  }
+  function deliverAck(item){
+    const ackSeg=item.ackSeg;
+    // RTT sample (deterministic jitter)
+    const sample=90+Math.floor(rng()*30);
+    sim.srtt=0.875*sim.srtt+0.125*sample;
+    sim.rto=Math.max(150,Math.round(sim.srtt*2.5));
+    if(ackSeg>sim.base){
+      const newly=ackSeg-sim.base;
+      sim.base=ackSeg;
+      sim.stats.ackedSegments=sim.base;
+      sim.dupAckCount=0;sim.lastAckSeg=ackSeg;
+      cc.onAck(newly);
+      sim.events.push({t:sim.tick,text:'✓ 視窗前進：base=seg#'+sim.base+'，cwnd='+cc.cwnd.toFixed(2)+'（'+cc.phase+'）',cls:'ack'});
+      sim.cwndHistory.push({t:sim.tick,cwnd:cc.cwnd,ssthresh:cc.ssthresh,phase:cc.phase});
+    }else if(ackSeg===sim.base&&sim.base<sim.next){
+      sim.dupAckCount++;sim.stats.dupAcks++;
+      sim.events.push({t:sim.tick,text:'dup ACK #'+sim.dupAckCount+'（ack='+seqOf(ackSeg)+'）',cls:'ack'});
+      if(sim.dupAckCount===3&&sim.base>=(sim.recoveryPoint||0)){
+        sim.recoveryPoint=sim.next; // don't re-enter fast recovery for the same loss episode
+        sim.stats.fastRetransmits++;
+        cc.onFastRetransmit();
+        sim.events.push({t:sim.tick,text:'⚡ 3 dup ACK → 快速重傳 seg#'+sim.base+'，進入 fast recovery（cwnd='+cc.cwnd+'）',cls:'ctl2'});
+        sim.dupAckCount=0;
+        sendData(sim.base,true);
+      }
+    }
+  }
+  function effectiveWindow(){return Math.max(1,Math.min(rwnd,Math.floor(cc.cwnd)));}
+  sim.effectiveWindow=effectiveWindow;
+  sim.step=function(){
+    if(sim.done)return null;
+    sim.tick++;
+    switch(sim.phase){
+      case 'closed':{
+        const pkt={from:'C',to:'S',flags:'SYN',seq:clientISN,ack:0,len:0,t:sim.tick,label:'SYN seq='+clientISN};
+        record(pkt,'→ '+pkt.label+'（Client 發起連線）','ctl2');
+        sim.phase='syn-sent';return pkt;}
+      case 'syn-sent':{
+        const pkt={from:'S',to:'C',flags:'SYN+ACK',seq:serverISN,ack:clientISN+1,len:0,t:sim.tick,
+          label:'SYN+ACK seq='+serverISN+' ack='+(clientISN+1)};
+        record(pkt,'← '+pkt.label,'ctl2');
+        sim.phase='syn-ack-received';return pkt;}
+      case 'syn-ack-received':{
+        const pkt={from:'C',to:'S',flags:'ACK',seq:clientISN+1,ack:serverISN+1,len:0,t:sim.tick,
+          label:'ACK seq='+(clientISN+1)+' ack='+(serverISN+1)};
+        record(pkt,'→ '+pkt.label+'（連線建立 ESTABLISHED）','ctl2');
+        sim.phase='established';return pkt;}
+      case 'established':{
+        // 1) send new data while the window allows (pipelining)
+        if(sim.next<total&&sim.next-sim.base<effectiveWindow()){
+          const pkt=sendData(sim.next,false);
+          sim.next++;
+          return pkt;
+        }
+        // 2) deliver oldest in-flight packet
+        if(sim.inFlight.length){
+          const item=sim.inFlight.shift();
+          if(item.kind==='data')deliverData(item);else deliverAck(item);
+          return item.pkt;
+        }
+        // 3) all acked -> teardown
+        if(sim.base>=total){
+          const finSeq=seqOf(total);
+          const pkt={from:'C',to:'S',flags:'FIN+ACK',seq:finSeq,ack:serverISN+1,len:0,t:sim.tick,label:'FIN seq='+finSeq};
+          record(pkt,'→ '+pkt.label+'（Client 要求關閉）','ctl2');
+          sim.phase='fin-sent';return pkt;
+        }
+        // 4) stall with unacked data and nothing in flight -> timeout
+        if(sim.base<sim.next){
+          sim.stats.timeouts++;
+          cc.onTimeout();
+          sim.events.push({t:sim.tick,text:'⏰ 逾時（RTO≈'+sim.rto+'ms）→ 重傳 seg#'+sim.base+'，cwnd 歸 1，ssthresh='+cc.ssthresh,cls:'lost'});
+          sim.dupAckCount=0;
+          return sendData(sim.base,true);
+        }
+        // window closed but nothing unacked shouldn't happen; force send
+        if(sim.next<total){const pkt=sendData(sim.next,false);sim.next++;return pkt;}
+        return null;}
+      case 'fin-sent':{
+        const pkt={from:'S',to:'C',flags:'ACK',seq:serverISN+1,ack:seqOf(total)+1,len:0,t:sim.tick,
+          label:'ACK ack='+(seqOf(total)+1)};
+        record(pkt,'← '+pkt.label+'（Server 確認 FIN）','ctl2');
+        sim.phase='fin-ack-received';return pkt;}
+      case 'fin-ack-received':{
+        const pkt={from:'S',to:'C',flags:'FIN+ACK',seq:serverISN+1,ack:seqOf(total)+1,len:0,t:sim.tick,
+          label:'FIN seq='+(serverISN+1)};
+        record(pkt,'← '+pkt.label+'（Server 要求關閉）','ctl2');
+        sim.phase='server-fin-sent';return pkt;}
+      case 'server-fin-sent':{
+        const pkt={from:'C',to:'S',flags:'ACK',seq:seqOf(total)+1,ack:serverISN+2,len:0,t:sim.tick,
+          label:'ACK ack='+(serverISN+2)};
+        record(pkt,'→ '+pkt.label+'（連線關閉 CLOSED）','ctl2');
+        sim.phase='closed-done';sim.done=true;return pkt;}
+    }
+    return null;
+  };
+  sim.run=function(maxSteps){
+    let n=0;maxSteps=maxSteps||10000;
+    while(!sim.done&&n<maxSteps){sim.step();n++;}
+    return n;
+  };
+  sim.throughput=function(){
+    // bytes acked per simulated RTT-ish tick (illustrative)
+    return sim.tick?Math.round(sim.stats.ackedSegments*MSS/Math.max(1,sim.tick)*10)/10:0;
+  };
+  return sim;
+}
+/* ================= UI ================= */
+const $=id=>document.getElementById(id);
+let sim=null,timer=null,scenarioOpts={};
+function esc(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}
+function readOpts(){
+  return Object.assign({
+    windowSize:parseInt($('win').value,10),
+    lossRate:parseInt($('loss').value,10)/100,
+    corruptRate:parseInt($('corrupt').value,10)/100,
+    totalSegments:parseInt($('segs').value,10),
+    seed:42,
+  },scenarioOpts);
+}
+function reset(){
+  stopPlay();
+  sim=createSim(readOpts());
+  render();
+}
+function renderDiagram(){
+  const pkts=sim.packets,rowH=30,top=44;
+  const width=560,height=top+Math.max(1,pkts.length)*rowH+14;
+  const xC=90,xS=width-90;
+  let s='<svg width="'+width+'" height="'+height+'" viewBox="0 0 '+width+' '+height+'" role="img" aria-label="TCP 序列圖">';
+  s+='<text x="'+xC+'" y="24" fill="#e8edf7" font-size="15" font-weight="bold" text-anchor="middle">Client</text>';
+  s+='<text x="'+xS+'" y="24" fill="#e8edf7" font-size="15" font-weight="bold" text-anchor="middle">Server</text>';
+  s+='<line x1="'+xC+'" y1="32" x2="'+xC+'" y2="'+(height-8)+'" stroke="#33415e" stroke-width="2"/>';
+  s+='<line x1="'+xS+'" y1="32" x2="'+xS+'" y2="'+(height-8)+'" stroke="#33415e" stroke-width="2"/>';
+  pkts.forEach((p,i)=>{
+    const y=top+i*rowH;
+    const fromX=p.from==='C'?xC:xS,toX=p.from==='C'?xS:xC;
+    const isAck=p.flags==='ACK';
+    const color=p.lost||p.corrupt?'#f87171':isAck?'#4ade80':p.flags.includes('SYN')||p.flags.includes('FIN')?'#fbbf24':'#60a5fa';
+    const endX=(p.lost)?(fromX+toX)/2:toX;
+    const dir=toX>fromX?1:-1;
+    s+='<g data-packet="'+i+'"><line x1="'+fromX+'" y1="'+y+'" x2="'+endX+'" y2="'+(y+12)+'" stroke="'+color+'" stroke-width="2"'+(p.lost?' stroke-dasharray="5 4"':'')+'/>';
+    if(p.lost)s+='<text x="'+endX+'" y="'+(y+16)+'" fill="#f87171" font-size="15" text-anchor="middle">✕</text>';
+    else s+='<path d="M '+endX+' '+(y+12)+' l '+(-dir*9)+' -4 l 0 8 z" fill="'+color+'"/>';
+    s+='<text x="'+((fromX+toX)/2)+'" y="'+(y+2)+'" fill="'+color+'" font-size="11.5" text-anchor="middle" font-family="monospace">'+esc(p.label)+(p.corrupt?'（損壞）':'')+'</text></g>';
+  });
+  s+='</svg>';
+  const wrap=$('diagramWrap');
+  wrap.innerHTML=s;
+  wrap.scrollTop=wrap.scrollHeight;
+}
+function renderChart(){
+  const hist=sim.cwndHistory,width=520,height=190,pad=34;
+  const maxT=Math.max(10,...hist.map(h=>h.t));
+  const maxY=Math.max(4,...hist.map(h=>Math.max(h.cwnd,h.ssthresh)))*1.15;
+  const X=t=>pad+(t/maxT)*(width-pad-10),Y=v=>height-26-(v/maxY)*(height-46);
+  let s='<svg width="'+width+'" height="'+height+'" viewBox="0 0 '+width+' '+height+'" role="img" aria-label="cwnd 圖表">';
+  s+='<line x1="'+pad+'" y1="'+(height-26)+'" x2="'+(width-10)+'" y2="'+(height-26)+'" stroke="#33415e"/>';
+  s+='<line x1="'+pad+'" y1="10" x2="'+pad+'" y2="'+(height-26)+'" stroke="#33415e"/>';
+  s+='<text x="4" y="18" fill="#9aa7c2" font-size="11">cwnd（段）</text>';
+  s+='<text x="'+(width-70)+'" y="'+(height-8)+'" fill="#9aa7c2" font-size="11">時間（步）</text>';
+  const line=(key,color,dash)=>'<polyline fill="none" stroke="'+color+'" stroke-width="2.2"'+(dash?' stroke-dasharray="5 4"':'')+' points="'+
+    hist.map(h=>X(h.t).toFixed(1)+','+Y(h[key]).toFixed(1)).join(' ')+'"/>';
+  s+=line('ssthresh','#fbbf24',true)+line('cwnd','#5eead4',false);
+  const last=hist[hist.length-1];
+  s+='<circle cx="'+X(last.t)+'" cy="'+Y(last.cwnd)+'" r="4" fill="#5eead4"/>';
+  s+='<text x="'+(pad+6)+'" y="18" fill="#5eead4" font-size="11">— cwnd</text>';
+  s+='<text x="'+(pad+66)+'" y="18" fill="#fbbf24" font-size="11">- - ssthresh</text>';
+  s+='</svg>';
+  $('chartWrap').innerHTML=s;
+  $('ccInfo').textContent='目前階段：'+({ 'slow-start':'Slow Start（慢啟動，指數成長）','congestion-avoidance':'Congestion Avoidance（擁塞避免，線性成長）','fast-recovery':'Fast Recovery（快速恢復）'}[sim.cc.phase])
+    +'・cwnd='+sim.cc.cwnd.toFixed(2)+' 段・ssthresh='+sim.cc.ssthresh+'・有效視窗 min(rwnd,cwnd)='+sim.effectiveWindow()+' 段';
+}
+function renderStats(){
+  const st=sim.stats;
+  const items=[
+    [sim.phase,'連線狀態'],[st.ackedSegments+' / '+sim.total,'已確認段數'],
+    [st.sent,'送出封包'],[st.retransmits,'重傳次數'],
+    [st.timeouts,'逾時次數'],[st.fastRetransmits,'快速重傳'],
+    [st.dupAcks,'dup ACK'],[Math.round(sim.srtt)+' ms','SRTT 估計'],
+    [sim.rto+' ms','RTO'],[sim.throughput()+' B/步','吞吐量（示意）'],
+  ];
+  $('stats').innerHTML=items.map(([n,l])=>'<div class="stat"><div class="num">'+esc(n)+'</div><div class="lbl">'+esc(l)+'</div></div>').join('');
+  $('phaseInfo').textContent='步驟 '+sim.tick+(sim.done?'・已完成 ✓':'');
+}
+function renderLog(){
+  $('log').innerHTML=sim.events.map(e=>'<div class="'+e.cls+'">['+e.t+'] '+esc(e.text)+'</div>').join('')
+    ||'<div>按「播放」或「單步」開始。</div>';
+  $('log').scrollTop=$('log').scrollHeight;
+}
+function render(){renderDiagram();renderChart();renderStats();renderLog();}
+function stopPlay(){if(timer){clearInterval(timer);timer=null;$('btnPlay').textContent='▶ 播放';}}
+$('btnPlay').addEventListener('click',()=>{
+  if(timer){stopPlay();return;}
+  if(sim.done)reset();
+  $('btnPlay').textContent='⏸ 暫停';
+  timer=setInterval(()=>{
+    sim.step();render();
+    if(sim.done)stopPlay();
+  },parseInt($('speed').value,10));
+});
+$('btnStep').addEventListener('click',()=>{stopPlay();sim.step();render();});
+$('btnRunAll').addEventListener('click',()=>{stopPlay();sim.run(2000);render();});
+$('btnReset').addEventListener('click',()=>{scenarioOpts={};reset();});
+const SCENARIOS={
+  normal:{win:4,loss:0,corrupt:0,segs:12,opts:{}},
+  fast:{win:8,loss:0,corrupt:0,segs:14,opts:{dropOnce:[2],initialCwnd:8,ssthresh:16}},
+  timeout:{win:4,loss:0,corrupt:0,segs:8,opts:{dropOnce:[6],initialCwnd:4,ssthresh:8}},
+  lossy:{win:6,loss:25,corrupt:5,segs:20,opts:{seed:7}},
+};
+function applyScenario(name){
+  const sc=SCENARIOS[name];if(!sc)return;
+  $('win').value=sc.win;$('loss').value=sc.loss;$('corrupt').value=sc.corrupt;$('segs').value=sc.segs;
+  scenarioOpts=sc.opts;
+  syncLabels();reset();
+}
+document.querySelectorAll('[data-scenario]').forEach(b=>b.addEventListener('click',()=>applyScenario(b.dataset.scenario)));
+function syncLabels(){
+  $('winVal').textContent=$('win').value;
+  $('lossVal').textContent=$('loss').value+'%';
+  $('corruptVal').textContent=$('corrupt').value+'%';
+  $('segVal').textContent=$('segs').value;
+}
+['win','loss','corrupt','segs'].forEach(id=>$(id).addEventListener('input',()=>{syncLabels();scenarioOpts={};reset();}));
+syncLabels();reset();
+window.__app={createSim,createCongestion,mulberry32,MSS,SCENARIOS,applyScenario,
+  get sim(){return sim;},reset};
+</script>
+</body>
+</html>
